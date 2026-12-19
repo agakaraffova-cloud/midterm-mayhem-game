@@ -358,18 +358,48 @@ jobs:
                   web.saveState(outState);
               }
 
+              // Leaving the app (Home, another app, screen off): silence the game first,
+              // and only then pause the page and freeze its timers, so no music can carry on.
               @Override
               protected void onPause() {
                   super.onPause();
-                  web.evaluateJavascript("window.mmPause && mmPause()", null);
-                  web.onPause();
+                  isResumed = false;
+                  web.evaluateJavascript("window.mmPause && mmPause(); 1", value -> {
+                      if (!isResumed) { web.onPause(); web.pauseTimers(); }
+                  });
               }
+
+              private boolean isResumed = false;
 
               @Override
               protected void onResume() {
                   super.onResume();
+                  isResumed = true;
+                  web.resumeTimers();
                   web.onResume();
                   web.evaluateJavascript("window.mmResume && mmResume()", null);
+              }
+
+              @Override
+              protected void onStop() {
+                  super.onStop();
+                  isResumed = false;
+                  web.evaluateJavascript("window.mmPause && mmPause()", null);
+                  web.onPause();
+                  web.pauseTimers();
+              }
+
+              // Leaving with Back closes the game completely.
+              @Override
+              protected void onDestroy() {
+                  if (web != null) {
+                      web.evaluateJavascript("window.mmPause && mmPause()", null);
+                      web.stopLoading();
+                      web.loadUrl("about:blank");
+                      web.destroy();
+                      web = null;
+                  }
+                  super.onDestroy();
               }
           }
           EOF
