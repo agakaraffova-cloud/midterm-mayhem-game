@@ -298,6 +298,8 @@ jobs:
           cat > src/main/AndroidManifest.xml <<EOF
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
               <application
                   android:label="$APP_NAME"
                   android:icon="@mipmap/ic_launcher"
@@ -325,6 +327,14 @@ jobs:
                   <receiver android:name=".MMWidgetLarge" android:exported="false" android:label="@string/mm_widget_large_label">
                       <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
                       <meta-data android:name="android.appwidget.provider" android:resource="@xml/mm_widget_large_info" />
+                  </receiver>
+                  <receiver android:name=".MMReminder" android:exported="false">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED" />
+                          <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                          <action android:name="android.intent.action.TIME_SET" />
+                          <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                      </intent-filter>
                   </receiver>
               </application>
           </manifest>
@@ -376,6 +386,16 @@ jobs:
                       }
                   });
                   setContentView(web);
+                  // Daily reminders (9:00 and 18:00, only if no lesson was finished that day)
+                  try { MMReminder.schedule(this); } catch (Exception e) { }
+                  if (android.os.Build.VERSION.SDK_INT >= 33
+                          && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                      android.content.SharedPreferences ask = getSharedPreferences("mm_reminders", MODE_PRIVATE);
+                      if (!ask.getBoolean("asked", false)) {
+                          ask.edit().putBoolean("asked", true).apply();
+                          requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 7);
+                      }
+                  }
                   if (savedInstanceState != null) web.restoreState(savedInstanceState);
                   else web.loadUrl("https://" + HOST + "/assets/game/index.html");
               }
@@ -494,7 +514,7 @@ jobs:
           print("icons made")
           EOF
 
-      - name: Write the Home screen widgets
+      - name: Write the Home screen widgets and daily reminders
         run: |
           cd app
           R=src/main/res
@@ -779,6 +799,7 @@ jobs:
                   for (String d : days) if (d.compareTo(oldest) >= 0) kept.add(d);
                   int streak = streak(kept);
                   p.edit().putStringSet("days", kept).putInt("best", Math.max(p.getInt("best", 0), streak)).apply();
+                  try { ((android.app.NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE)).cancel(950); } catch (Exception e) { }
                   updateAll(ctx);
               }
 
@@ -789,6 +810,16 @@ jobs:
                   int n = 0;
                   while (days.contains(key(c))) { n++; c.add(Calendar.DATE, -1); }
                   return n;
+              }
+
+              /** Was a lesson finished today? */
+              static boolean doneToday(Context ctx) {
+                  return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getStringSet("days", new HashSet<String>()).contains(key(Calendar.getInstance()));
+              }
+
+              /** The current streak (days in a row, ending today or yesterday). */
+              static int currentStreak(Context ctx) {
+                  return streak(ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getStringSet("days", new HashSet<String>()));
               }
 
               static void updateAll(Context ctx) {
@@ -880,6 +911,107 @@ jobs:
           }
           EOF
           done
+          # ---------- Daily reminders (9:00 and 18:00, only if no lesson was finished that day) ----------
+          cat > $R/drawable/ic_stat_mm.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFFFF" android:pathData="M10.5,22A7,7 0,1 1,10.5,8A7,7 0,1 1,10.5,22Z" />
+              <path android:fillColor="#FFFFFFFF" android:pathData="M13.2,8.6L15.4,6.4L17.6,8.6L15.4,10.8Z" />
+              <path android:strokeColor="#FFFFFFFF" android:strokeWidth="1.6" android:strokeLineCap="round" android:fillColor="#00000000" android:pathData="M16.2,5.6Q17,2.8 19.8,3.2" />
+              <path android:fillColor="#FFFFFFFF" android:pathData="M20.6,1.4L21.4,2.6L22.8,2.8L21.8,3.7L22,5.1L20.8,4.4L19.6,5L19.9,3.6L18.9,2.6L20.3,2.5Z" />
+          </vector>
+          EOF
+
+          cat > $J/MMReminder.java <<'EOF'
+          package com.aga.midtermmayhem.game;
+
+          import android.app.AlarmManager;
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.os.Build;
+          import java.util.Calendar;
+
+          /** Reminds at 9:00 and 18:00 (phone clock) when no lesson was finished that day. */
+          public class MMReminder extends BroadcastReceiver {
+              static final String ACTION = "com.aga.midtermmayhem.game.REMIND";
+              static final String CHANNEL = "mm_daily";
+              static final int[] HOURS = {9, 18};
+              static final long LATE = 3L * 60 * 60 * 1000; // a reminder more than 3 hours late is skipped
+
+              @Override
+              public void onReceive(Context ctx, Intent intent) {
+                  if (ACTION.equals(intent.getAction())) {
+                      int slot = intent.getIntExtra("slot", 0);
+                      long at = intent.getLongExtra("at", 0);
+                      boolean onTime = at == 0 || System.currentTimeMillis() - at < LATE;
+                      try { if (onTime && !MMWidget.doneToday(ctx)) notify(ctx, slot); } catch (Exception e) { }
+                  }
+                  schedule(ctx);
+              }
+
+              /** Sets the next 9:00 and the next 18:00. Safe to call any number of times. */
+              static void schedule(Context ctx) {
+                  AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
+                  if (am == null) return;
+                  long now = System.currentTimeMillis();
+                  for (int i = 0; i < HOURS.length; i++) {
+                      Calendar c = Calendar.getInstance();
+                      c.set(Calendar.HOUR_OF_DAY, HOURS[i]);
+                      c.set(Calendar.MINUTE, 0);
+                      c.set(Calendar.SECOND, 0);
+                      c.set(Calendar.MILLISECOND, 0);
+                      if (c.getTimeInMillis() <= now + 1000) c.add(Calendar.DATE, 1);
+                      long t = c.getTimeInMillis();
+                      Intent it = new Intent(ctx, MMReminder.class).setAction(ACTION).putExtra("slot", i).putExtra("at", t);
+                      int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
+                      PendingIntent pi = PendingIntent.getBroadcast(ctx, 900 + i, it, flags);
+                      if (Build.VERSION.SDK_INT >= 23) am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, t, pi);
+                      else am.set(AlarmManager.RTC_WAKEUP, t, pi);
+                  }
+              }
+
+              static void notify(Context ctx, int slot) {
+                  NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+                  if (nm == null) return;
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      NotificationChannel ch = new NotificationChannel(CHANNEL, "Daily reminders", NotificationManager.IMPORTANCE_DEFAULT);
+                      ch.setDescription("9:00 and 18:00, only on days without a finished lesson");
+                      nm.createNotificationChannel(ch);
+                  }
+                  int streak = MMWidget.currentStreak(ctx);
+                  String title, text;
+                  if (slot == 0) {
+                      title = "\uD83D\uDCA3 The bomb is ticking!";
+                      text = "Nigel and Bob are plotting again. One quick game saves Earth today.";
+                  } else {
+                      title = "\u23F0 Last call, Earth-saver!";
+                      text = streak > 0
+                              ? "No lesson yet today. Your " + streak + "-day streak ends at midnight!"
+                              : "No lesson yet today. Earth is still waiting for you.";
+                  }
+                  Intent open = new Intent(ctx, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                  int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
+                  PendingIntent tap = PendingIntent.getActivity(ctx, 950, open, flags);
+                  Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(ctx, CHANNEL) : new Notification.Builder(ctx);
+                  b.setSmallIcon(R.drawable.ic_stat_mm)
+                   .setContentTitle(title)
+                   .setContentText(text)
+                   .setStyle(new Notification.BigTextStyle().bigText(text))
+                   .setColor(0xFF6A3D9A)
+                   .setContentIntent(tap)
+                   .setAutoCancel(true);
+                  nm.notify(950, b.build());
+              }
+          }
+          EOF
+          echo "Daily reminders written"
+
           echo "Home screen widgets written"
 
       - name: Build the APK
