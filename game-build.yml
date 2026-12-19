@@ -1,0 +1,450 @@
+name: Build Midterm Mayhem game APK
+
+on:
+  workflow_dispatch:
+  push:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get the files
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Unpack the game
+        run: |
+          ZIPS=$(ls *.zip 2>/dev/null | wc -l)
+          if [ "$ZIPS" != "1" ]; then echo "There must be exactly ONE .zip file in the repository (found $ZIPS)."; exit 1; fi
+          mkdir -p unpacked
+          unzip -q *.zip -d unpacked
+          INDEX=$(find unpacked -name index.html | head -n 1)
+          if [ -z "$INDEX" ]; then echo "No index.html found in the zip."; exit 1; fi
+          GAME_DIR=$(dirname "$INDEX")
+          mkdir -p app/src/main/assets/game
+          cp -r "$GAME_DIR"/. app/src/main/assets/game/
+          VERSION=$(grep -oE 'Alpha [0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+)?' app/src/main/assets/game/index.html | head -n 1 | sed 's/Alpha //')
+          echo "GAME_VERSION=${VERSION:-0.0.0}" >> "$GITHUB_ENV"
+          echo "BASE_VERSION=$(echo "${VERSION:-0.0.0}" | grep -oE '^[0-9]+\.[0-9]+\.[0-9]+')" >> "$GITHUB_ENV"
+          echo "Game version: ${VERSION:-unknown}"
+
+      - name: Save the fonts inside the app (so it works offline)
+        run: |
+          python3 - <<'EOF'
+          import re, os, urllib.request
+          path = "app/src/main/assets/game/index.html"
+          html = open(path, encoding="utf-8").read()
+          ua = {"User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"}
+          def get(url):
+              return urllib.request.urlopen(urllib.request.Request(url, headers=ua), timeout=30).read()
+          try:
+              for link in re.findall(r'href="(https://fonts\.googleapis\.com/css2[^"]+)"', html):
+                  css = get(link.replace("&amp;", "&")).decode("utf-8")
+                  os.makedirs("app/src/main/assets/game/fonts", exist_ok=True)
+                  for i, font_url in enumerate(sorted(set(re.findall(r"url\((https://[^)]+)\)", css)))):
+                      name = f"font{i}.woff2"
+                      open(f"app/src/main/assets/game/fonts/{name}", "wb").write(get(font_url))
+                      css = css.replace(font_url, name)
+                  open("app/src/main/assets/game/fonts/fonts.css", "w", encoding="utf-8").write(css)
+                  html = html.replace(link, "fonts/fonts.css")
+              print("fonts saved")
+          except Exception as e:
+              print("Could not save the fonts, the app will load them online instead:", e)
+          open(path, "w", encoding="utf-8").write(html)
+          EOF
+
+      - name: Add the app-only parts (Speak intro, remember the name, check for updates)
+        run: |
+          python3 - <<'EOF'
+          import re, shutil, os, sys, json
+          game = sys.argv[1] if len(sys.argv) > 1 else "app/src/main/assets/game"
+          path = os.path.join(game, "index.html")
+          html = open(path, encoding="utf-8").read()
+
+          # What this build is, for "Check for updates" (GitHub fills these in while building)
+          info = {
+              "MM_APP": True,
+              "MM_APP_VERSION": os.environ.get("GAME_VERSION", ""),
+              "MM_APP_BUILD": int(os.environ.get("GITHUB_RUN_NUMBER", "0") or 0),
+              "MM_UPDATE_REPO": os.environ.get("GITHUB_REPOSITORY", ""),
+          }
+          app_info = "<script>" + "".join(f"window.{k} = {json.dumps(v)};" for k, v in info.items()) + "</script>"
+
+          has_logo = os.path.exists("speak-logo.png")
+          if has_logo:
+              shutil.copy("speak-logo.png", os.path.join(game, "img", "speak-logo.png"))
+          else:
+              print("No speak-logo.png in the repository: the app starts without the intro.")
+
+          style = """<style>
+          #fs{display:none!important}
+          #updBtn{display:block;margin:10px auto 0;background:none;border:0;padding:6px;color:var(--mute);font:600 13px Nunito,sans-serif;text-decoration:underline}
+          #updNote .upd-ver{font-size:13px;color:#5f5870}
+          #updNote ol{margin:4px 0 8px 22px;padding:0}
+          #updNote .warn{background:#fdecea;border-radius:4px;padding:6px 8px;color:#8a1c12;font-size:14px}
+          #updNote .row{display:flex;gap:8px;justify-content:flex-end;margin-top:10px}
+          #updNote .row button{float:none}
+          #updNote .row .later{background:#e6e1cf;color:var(--print)}
+          """
+          intro_style = """#mm-intro{position:fixed;inset:0;z-index:2147483000;display:flex;align-items:center;justify-content:center;background:#1E1B2E url(img/bg-class-portrait.webp) center/cover no-repeat;transition:opacity .8s ease}
+          @media (orientation:landscape){#mm-intro{background-image:url(img/bg-class-landscape.webp)}}
+          #mm-intro img{width:min(72vw,calc(55vh * 1.69),520px);height:auto;opacity:0;filter:drop-shadow(0 0 22px rgba(255,255,255,.9));animation:mmLogo 3.4s ease-in-out .4s forwards}
+          @keyframes mmLogo{0%{opacity:0;transform:scale(.97)}30%{opacity:1;transform:scale(1)}70%{opacity:1;transform:scale(1)}100%{opacity:0;transform:scale(1)}}
+          #mm-intro.gone{opacity:0;pointer-events:none}
+          @media (prefers-reduced-motion:reduce){#mm-intro img{animation:none;opacity:1}}
+          """
+          head = style + (intro_style if has_logo else "") + "</style>\n</head>"
+
+          intro = """<div id="mm-intro" aria-label="Speak Language School"><img src="img/speak-logo.png" alt="Speak Language School"></div>
+          <script>
+          (function () {
+            var el = document.getElementById("mm-intro");
+            if (!el) return;
+            var done = false;
+            function end() {
+              if (done) return;
+              done = true;
+              el.classList.add("gone");
+              setTimeout(function () { el.remove(); }, 900);
+            }
+            el.querySelector("img").addEventListener("animationend", end);
+            el.addEventListener("click", function (e) { e.stopPropagation(); end(); });
+            var still = window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
+            setTimeout(end, still ? 2000 : 5000);
+          })();
+          </script>"""
+          body = app_info + ("\n" + intro if has_logo else "")
+
+          end = """<script>
+          // Remember the name typed in the name box (only names that pass the name filter).
+          (function () {
+            var box = document.getElementById("name");
+            if (!box) return;
+            var KEY = "mm-name";
+            var err = document.getElementById("nameErr");
+            // The game's own name filter shows its "Nice try!" warning on bad names.
+            function refused() { return err && !err.hidden; }
+            box.addEventListener("input", function () {
+              try {
+                var v = box.value.trim();
+                if (!v) localStorage.removeItem(KEY);
+                else if (!refused()) localStorage.setItem(KEY, v);
+              } catch (e) {}
+            });
+            try {
+              var saved = localStorage.getItem(KEY);
+              if (saved && !box.value) {
+                box.value = saved;
+                box.dispatchEvent(new Event("input", { bubbles: true }));
+                if (refused()) { box.value = ""; localStorage.removeItem(KEY); box.dispatchEvent(new Event("input", { bubbles: true })); }
+              }
+            } catch (e) {}
+          })();
+
+          // Check for updates: compares this app's build with the newest GitHub release.
+          (function () {
+            var V = window.MM_APP_VERSION || "?", BUILD = +window.MM_APP_BUILD || 0, REPO = window.MM_UPDATE_REPO;
+            var fs = document.getElementById("fs");
+            if (!fs || !REPO) return;
+            var btn = document.createElement("button");
+            btn.id = "updBtn"; btn.type = "button";
+            btn.textContent = "Check for updates · Alpha " + V;
+            fs.parentNode.appendChild(btn);
+            var note = document.createElement("div");
+            note.className = "bugnote"; note.id = "updNote"; note.hidden = true;
+            note.setAttribute("role", "dialog"); note.setAttribute("aria-label", "App updates");
+            document.body.appendChild(note);
+            function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); }
+            function show(h) {
+              note.innerHTML = h; note.hidden = false;
+              var close = note.querySelectorAll("[data-close]");
+              for (var i = 0; i < close.length; i++) close[i].onclick = function () { note.hidden = true; };
+            }
+            // Release name: v0.2.19-build-6; its title shows the full version: "Midterm Mayhem 0.2.19-2 (build 6)"
+            function parse(rel) {
+              var b = /-build-(\\d+)$/.exec(rel.tag_name || "");
+              if (!b) return null;
+              var full = /Mayhem\\s+(\\S+)\\s+\\(build/.exec(rel.name || ""), plain = /^v?(\\d+\\.\\d+\\.\\d+)/.exec(rel.tag_name);
+              return { v: full ? full[1] : plain ? plain[1] : "?", b: +b[1] };
+            }
+            btn.addEventListener("click", function () {
+              show("<h3>Checking for updates…</h3><p>One moment.</p>");
+              fetch("https://api.github.com/repos/" + REPO + "/releases/latest", { headers: { Accept: "application/vnd.github+json" }, cache: "no-store" })
+                .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+                .then(function (rel) {
+                  var L = parse(rel);
+                  if (!L) throw new Error("no version");
+                  if (L.b <= BUILD) {
+                    show("<h3>You're up to date ✓</h3><p>This is the newest version of the app: Alpha " + esc(V) + ".</p><div class=\\"row\\"><button data-close>OK</button></div>");
+                    return;
+                  }
+                  var apk = (rel.assets || []).filter(function (a) { return /\\.apk$/i.test(a.name); })[0];
+                  var url = apk ? apk.browser_download_url : rel.html_url;
+                  show("<h3>Update available!</h3>" +
+                    "<p class=\\"upd-ver\\">New: Alpha " + esc(L.v) + " (build " + L.b + ") · You have: Alpha " + esc(V) + " (build " + BUILD + ")</p>" +
+                    "<p>How to update:</p><ol><li>Tap <b>Download</b>.</li><li>Open the downloaded file.</li><li>Tap <b>Update</b>. Your name and scoreboard stay.</li></ol>" +
+                    "<p class=\\"warn\\">If your phone says the app can't be installed, uninstall the old app first. ⚠ That deletes your saved name and Challenge scoreboard.</p>" +
+                    "<div class=\\"row\\"><button class=\\"later\\" data-close>Not now</button><button id=\\"updGo\\">Download</button></div>");
+                  document.getElementById("updGo").onclick = function () { location.href = url; };
+                })
+                .catch(function () {
+                  show("<h3>Couldn't check</h3><p>Check your internet connection and try again.</p><div class=\\"row\\"><button data-close>OK</button></div>");
+                });
+            });
+          })();
+          </script>
+          </body>"""
+
+          html = html.replace("</head>", head, 1)
+          html = re.sub(r"(<body[^>]*>)", lambda m: m.group(1) + "\n" + body, html, count=1)
+          i = html.rfind("</body>")
+          html = html[:i] + end + html[i + len("</body>"):]
+          open(path, "w", encoding="utf-8").write(html)
+          print("app-only parts added")
+          EOF
+
+      - name: Write the app
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+        run: |
+          APP_NAME="Midterm Mayhem"
+          cd app
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "MidtermMayhemGame"
+          EOF
+
+          cat > build.gradle <<EOF
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'com.aga.midtermmayhem.game'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'com.aga.midtermmayhem.game'
+                  minSdk 21
+                  targetSdk 35
+                  versionCode ${{ github.run_number }}
+                  versionName '$GAME_VERSION'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              androidResources { noCompress 'mp4', 'webp', 'jpg', 'png' }
+          }
+          dependencies {
+              implementation 'androidx.webkit:webkit:1.12.1'
+          }
+          EOF
+
+          printf "org.gradle.jvmargs=-Xmx2g\nandroid.useAndroidX=true\n" > gradle.properties
+
+          # Sign every build with your permanent key, so new versions install over the old app
+          if [ -n "$SIGNING_KEY" ] && [ -n "$SIGNING_PASSWORD" ]; then
+            echo "$SIGNING_KEY" | base64 -d > mm-signing.p12
+          cat >> build.gradle <<'EOF'
+          android {
+              signingConfigs {
+                  debug {
+                      storeFile file('mm-signing.p12')
+                      storePassword System.getenv('SIGNING_PASSWORD')
+                      keyAlias 'midterm-mayhem'
+                      keyPassword System.getenv('SIGNING_PASSWORD')
+                  }
+              }
+          }
+          EOF
+            echo "Signing with your permanent key."
+          else
+            echo "::warning::No SIGNING_KEY / SIGNING_PASSWORD secret: this APK gets a random key and can't update an installed app."
+          fi
+
+          mkdir -p src/main/java/com/aga/midtermmayhem/game src/main/res/values src/main/res/mipmap-anydpi-v26
+
+          cat > src/main/AndroidManifest.xml <<EOF
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application
+                  android:label="$APP_NAME"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher_round"
+                  android:allowBackup="false">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:theme="@android:style/Theme.Material.NoActionBar"
+                      android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|uiMode"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > src/main/java/com/aga/midtermmayhem/game/MainActivity.java <<'EOF'
+          package com.aga.midtermmayhem.game;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebResourceResponse;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import androidx.webkit.WebViewAssetLoader;
+
+          public class MainActivity extends Activity {
+              private static final String HOST = "appassets.androidplatform.net";
+              private WebView web;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  final WebViewAssetLoader loader = new WebViewAssetLoader.Builder()
+                          .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this))
+                          .build();
+                  web = new WebView(this);
+                  WebSettings s = web.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setMediaPlaybackRequiresUserGesture(false);
+                  s.setAllowFileAccess(false);
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                          return loader.shouldInterceptRequest(request.getUrl());
+                      }
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                          Uri url = request.getUrl();
+                          if (HOST.equals(url.getHost())) return false;
+                          try { startActivity(new Intent(Intent.ACTION_VIEW, url)); } catch (Exception e) { }
+                          return true;
+                      }
+                  });
+                  setContentView(web);
+                  if (savedInstanceState != null) web.restoreState(savedInstanceState);
+                  else web.loadUrl("https://" + HOST + "/assets/game/index.html");
+              }
+
+              @Override
+              protected void onSaveInstanceState(Bundle outState) {
+                  super.onSaveInstanceState(outState);
+                  web.saveState(outState);
+              }
+
+              @Override
+              protected void onPause() {
+                  super.onPause();
+                  web.evaluateJavascript("window.mmPause && mmPause()", null);
+                  web.onPause();
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  web.onResume();
+                  web.evaluateJavascript("window.mmResume && mmResume()", null);
+              }
+          }
+          EOF
+
+          cat > src/main/res/values/colors.xml <<'EOF'
+          <resources>
+              <color name="icon_background">#1E1B2E</color>
+          </resources>
+          EOF
+
+          for NAME in ic_launcher ic_launcher_round; do
+          cat > src/main/res/mipmap-anydpi-v26/$NAME.xml <<'EOF'
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/icon_background" />
+              <foreground android:drawable="@mipmap/ic_launcher_foreground" />
+          </adaptive-icon>
+          EOF
+          done
+
+      - name: Make the icons from bomb.png
+        run: |
+          pip install --quiet pillow
+          python3 - <<'EOF'
+          from PIL import Image, ImageDraw
+          import os
+          bomb = Image.open("bomb.png").convert("RGBA")
+          box = bomb.split()[3].point(lambda a: 255 if a > 8 else 0).getbbox()
+          bomb = bomb.crop(box)
+          bg = (30, 27, 46, 255)
+          def fit(img, size):
+              w, h = img.size
+              k = size / max(w, h)
+              return img.resize((max(1, round(w * k)), max(1, round(h * k))), Image.LANCZOS)
+          def place(canvas, img):
+              x = (canvas.width - img.width) // 2
+              y = (canvas.height - img.height) // 2
+              canvas.alpha_composite(img, (x, y))
+              return canvas
+          for folder, scale in {"mdpi": 1, "hdpi": 1.5, "xhdpi": 2, "xxhdpi": 3, "xxxhdpi": 4}.items():
+              d = f"app/src/main/res/mipmap-{folder}"
+              os.makedirs(d, exist_ok=True)
+              fg = round(108 * scale)
+              place(Image.new("RGBA", (fg, fg), (0, 0, 0, 0)), fit(bomb, round(64 * scale))).save(f"{d}/ic_launcher_foreground.png")
+              s = round(48 * scale)
+              for name, round_icon in (("ic_launcher", False), ("ic_launcher_round", True)):
+                  icon = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+                  mask = Image.new("L", (s, s), 0)
+                  dr = ImageDraw.Draw(mask)
+                  if round_icon:
+                      dr.ellipse((0, 0, s - 1, s - 1), fill=255)
+                  else:
+                      dr.rounded_rectangle((0, 0, s - 1, s - 1), radius=round(s * 0.22), fill=255)
+                  icon.paste(Image.new("RGBA", (s, s), bg), (0, 0), mask)
+                  place(icon, fit(bomb, round(s * 0.7))).save(f"{d}/{name}.png")
+          print("icons made")
+          EOF
+
+      - name: Build the APK
+        env:
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+        run: |
+          cd app
+          gradle assembleDebug --no-daemon
+          cp build/outputs/apk/debug/*.apk "../Midterm-Mayhem-$GAME_VERSION.apk"
+
+      - name: Keep the APK (Actions tab)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Midterm-Mayhem-game-APK
+          path: Midterm-Mayhem-*.apk
+
+      - name: Put the APK in Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$BASE_VERSION-build-${{ github.run_number }}" Midterm-Mayhem-*.apk \
+            --title "Midterm Mayhem $GAME_VERSION (build ${{ github.run_number }})" \
+            --notes "Tap the .apk file below to download the game."
