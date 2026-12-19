@@ -68,7 +68,7 @@ jobs:
           open(path, "w", encoding="utf-8").write(html)
           EOF
 
-      - name: Add the app-only parts (Speak intro, remember the name, check for updates, widget link)
+      - name: Add the app-only parts (Speak intro, remember the name, check for updates, widget link, tattle)
         run: |
           python3 - <<'EOF'
           import re, shutil, os, sys, json
@@ -100,6 +100,12 @@ jobs:
           #updNote .row{display:flex;gap:8px;justify-content:flex-end;margin-top:10px}
           #updNote .row button{float:none}
           #updNote .row .later{background:#e6e1cf;color:var(--print)}
+          .bugnote .tattle-row{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;clear:both}
+          .bugnote .tattle-row button{float:none}
+          .bugnote .tattle-go{background:var(--pen)!important;margin-right:auto}
+          .bugnote .tattle-later{background:#e6e1cf!important;color:var(--print)!important}
+          .bugnote .tattle-ask{background:#fdf3d8;border-radius:4px;padding:8px;margin:0 0 8px}
+          .bugnote .tattle-ask p{margin:0 0 8px}
           """
           intro_style = """#mm-intro{position:fixed;inset:0;z-index:2147483000;display:flex;align-items:center;justify-content:center;background:#1E1B2E url(img/bg-class-portrait.webp) center/cover no-repeat;transition:opacity .8s ease}
           @media (orientation:landscape){#mm-intro{background-image:url(img/bg-class-landscape.webp)}}
@@ -166,6 +172,51 @@ jobs:
               if (on && !told) { told = true; try { MMAndroid.lessonDone(); } catch (e) {} }
               if (!on) told = false;
             }).observe(res, { attributes: true, attributeFilter: ["class"] });
+          })();
+
+          // "Tattle to the teacher": e-mails the bug note's details to Aga (asks first, because it leaves the app).
+          (function () {
+            var note = document.getElementById("bugNote"), info = document.getElementById("bugInfo"),
+                close = document.getElementById("bugClose"), bug = document.getElementById("bugBtn");
+            if (!note || !info || !close || !bug) return;
+            var TO = "lazycreativexd@gmail.com";
+            var ask = document.createElement("div");
+            ask.className = "tattle-ask"; ask.hidden = true;
+            ask.innerHTML = "<p>\\ud83d\\udce7 Tattling \\u201cto the teacher\\u201d will leave the app and open your email, with this report already written in it.</p>" +
+              "<div class=\\"tattle-row\\"><button type=\\"button\\" class=\\"tattle-later\\" id=\\"tattleNo\\">No, thank you</button><button type=\\"button\\" id=\\"tattleOk\\">Ok!</button></div>";
+            var row = document.createElement("div");
+            row.className = "tattle-row";
+            var go = document.createElement("button");
+            go.type = "button"; go.className = "tattle-go"; go.id = "tattleBtn";
+            go.textContent = "\\ud83d\\udce7 Tattle to the teacher";
+            close.parentNode.insertBefore(ask, close);
+            close.parentNode.insertBefore(row, close);
+            row.appendChild(go); row.appendChild(close);
+            function reset() { ask.hidden = true; row.hidden = false; }
+            bug.addEventListener("click", reset);
+            go.addEventListener("click", function () { ask.hidden = false; row.hidden = true; });
+            document.getElementById("tattleNo").addEventListener("click", reset);
+            document.getElementById("tattleOk").addEventListener("click", function () {
+              // The note's details line: "version · course · Level: x · Mode: y · QUESTION n · ⏱ m:ss · ID: id · Name: n"
+              var parts = (info.textContent || "").split(" \\u00b7 "), lines = [], where = [], qid = "", who = "";
+              lines.push("Version: " + (parts[0] || "?"));
+              for (var i = 1; i < parts.length; i++) {
+                var p = parts[i].trim(), m = /^(Level|Mode|ID|Name): (.*)$/.exec(p);
+                if (m) {
+                  if (m[1] === "ID") qid = m[2];
+                  else if (m[1] === "Name") who = m[2];
+                  else lines.push(m[1] + ": " + m[2]);
+                } else if (i === 1 && !/^(QUESTION|PART|results|title screen)/i.test(p) && !/screen$/.test(p)) lines.push("Course: " + p);
+                else where.push(p);
+              }
+              if (where.length) lines.push("Where: " + where.join(" \\u00b7 "));
+              if (qid) lines.push("Question ID: " + qid);
+              if (who) lines.push("Name: " + who);
+              var body = ["Midterm Mayhem bug report \\ud83d\\udc1e", ""].concat(lines, ["", "User note: "]).join("\\n");
+              var subject = "Midterm Mayhem bug report \\u00b7 " + (qid || where.join(" ") || "app");
+              reset(); note.hidden = true;
+              location.href = "mailto:" + TO + "?subject=" + encodeURIComponent(subject) + "&body=" + encodeURIComponent(body);
+            });
           })();
 
           // Check for updates: compares this app's build with the newest GitHub release.
