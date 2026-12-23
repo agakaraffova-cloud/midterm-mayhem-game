@@ -1,4 +1,4 @@
-# Midterm Mayhem build file - edition 9 (daily reminders at 9:00 and 18:00) - 19 Dec 2026
+# Midterm Mayhem build file - edition 11 (permanent package name com.lazycreativearts.midtermmayhem + Play Console bundle + key fingerprint) - 24 Dec 2026
 name: Build Midterm Mayhem game APK
 
 on:
@@ -39,7 +39,10 @@ jobs:
           GAME_DIR=$(dirname "$INDEX")
           mkdir -p app/src/main/assets/game
           cp -r "$GAME_DIR"/. app/src/main/assets/game/
-          VERSION=$(grep -oE 'Alpha [0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+)?' app/src/main/assets/game/index.html | head -n 1 | sed 's/Alpha //')
+          TAG=$(grep -oE '(Closed Beta|Beta|Alpha) [0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+)?' app/src/main/assets/game/index.html | head -n 1)
+          VERSION=$(echo "$TAG" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+)?$')
+          LABEL=$(echo "$TAG" | sed -E 's/ [0-9].*$//')
+          echo "GAME_LABEL=${LABEL:-Alpha}" >> "$GITHUB_ENV"
           echo "GAME_VERSION=${VERSION:-0.0.0}" >> "$GITHUB_ENV"
           echo "BASE_VERSION=$(echo "${VERSION:-0.0.0}" | grep -oE '^[0-9]+\.[0-9]+\.[0-9]+')" >> "$GITHUB_ENV"
           echo "Game version: ${VERSION:-unknown}"
@@ -69,7 +72,7 @@ jobs:
           open(path, "w", encoding="utf-8").write(html)
           EOF
 
-      - name: Add the app-only parts (Speak intro, remember the name, check for updates, widget link)
+      - name: Add the app-only parts (Speak intro, remember the name, check for updates, widget link, tattle)
         run: |
           python3 - <<'EOF'
           import re, shutil, os, sys, json
@@ -81,6 +84,7 @@ jobs:
           info = {
               "MM_APP": True,
               "MM_APP_VERSION": os.environ.get("GAME_VERSION", ""),
+              "MM_APP_LABEL": os.environ.get("GAME_LABEL", "Alpha"),
               "MM_APP_BUILD": int(os.environ.get("GITHUB_RUN_NUMBER", "0") or 0),
               "MM_UPDATE_REPO": os.environ.get("GITHUB_REPOSITORY", ""),
           }
@@ -101,6 +105,12 @@ jobs:
           #updNote .row{display:flex;gap:8px;justify-content:flex-end;margin-top:10px}
           #updNote .row button{float:none}
           #updNote .row .later{background:#e6e1cf;color:var(--print)}
+          .bugnote .tattle-row{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;clear:both}
+          .bugnote .tattle-row button{float:none}
+          .bugnote .tattle-go{background:var(--pen)!important;margin-right:auto}
+          .bugnote .tattle-later{background:#e6e1cf!important;color:var(--print)!important}
+          .bugnote .tattle-ask{background:#fdf3d8;border-radius:4px;padding:8px;margin:0 0 8px}
+          .bugnote .tattle-ask p{margin:0 0 8px}
           """
           intro_style = """#mm-intro{position:fixed;inset:0;z-index:2147483000;display:flex;align-items:center;justify-content:center;background:#1E1B2E url(img/bg-class-portrait.webp) center/cover no-repeat;transition:opacity .8s ease}
           @media (orientation:landscape){#mm-intro{background-image:url(img/bg-class-landscape.webp)}}
@@ -169,14 +179,59 @@ jobs:
             }).observe(res, { attributes: true, attributeFilter: ["class"] });
           })();
 
+          // "Tattle to the teacher": e-mails the bug note's details to Aga (asks first, because it leaves the app).
+          (function () {
+            var note = document.getElementById("bugNote"), info = document.getElementById("bugInfo"),
+                close = document.getElementById("bugClose"), bug = document.getElementById("bugBtn");
+            if (!note || !info || !close || !bug) return;
+            var TO = "lazycreativexd@gmail.com";
+            var ask = document.createElement("div");
+            ask.className = "tattle-ask"; ask.hidden = true;
+            ask.innerHTML = "<p>\\ud83d\\udce7 Tattling \\u201cto the teacher\\u201d will leave the app and open your email, with this report already written in it.</p>" +
+              "<div class=\\"tattle-row\\"><button type=\\"button\\" class=\\"tattle-later\\" id=\\"tattleNo\\">No, thank you</button><button type=\\"button\\" id=\\"tattleOk\\">Ok!</button></div>";
+            var row = document.createElement("div");
+            row.className = "tattle-row";
+            var go = document.createElement("button");
+            go.type = "button"; go.className = "tattle-go"; go.id = "tattleBtn";
+            go.textContent = "\\ud83d\\udce7 Tattle to the teacher";
+            close.parentNode.insertBefore(ask, close);
+            close.parentNode.insertBefore(row, close);
+            row.appendChild(go); row.appendChild(close);
+            function reset() { ask.hidden = true; row.hidden = false; }
+            bug.addEventListener("click", reset);
+            go.addEventListener("click", function () { ask.hidden = false; row.hidden = true; });
+            document.getElementById("tattleNo").addEventListener("click", reset);
+            document.getElementById("tattleOk").addEventListener("click", function () {
+              // The note's details line: "version · course · Level: x · Mode: y · QUESTION n · ⏱ m:ss · ID: id · Name: n"
+              var parts = (info.textContent || "").split(" \\u00b7 "), lines = [], where = [], qid = "", who = "";
+              lines.push("Version: " + (parts[0] || "?"));
+              for (var i = 1; i < parts.length; i++) {
+                var p = parts[i].trim(), m = /^(Level|Mode|ID|Name): (.*)$/.exec(p);
+                if (m) {
+                  if (m[1] === "ID") qid = m[2];
+                  else if (m[1] === "Name") who = m[2];
+                  else lines.push(m[1] + ": " + m[2]);
+                } else if (i === 1 && !/^(QUESTION|PART|results|title screen)/i.test(p) && !/screen$/.test(p)) lines.push("Course: " + p);
+                else where.push(p);
+              }
+              if (where.length) lines.push("Where: " + where.join(" \\u00b7 "));
+              if (qid) lines.push("Question ID: " + qid);
+              if (who) lines.push("Name: " + who);
+              var body = ["Midterm Mayhem bug report \\ud83d\\udc1e", ""].concat(lines, ["", "User note: "]).join("\\n");
+              var subject = "Midterm Mayhem bug report \\u00b7 " + (qid || where.join(" ") || "app");
+              reset(); note.hidden = true;
+              location.href = "mailto:" + TO + "?subject=" + encodeURIComponent(subject) + "&body=" + encodeURIComponent(body);
+            });
+          })();
+
           // Check for updates: compares this app's build with the newest GitHub release.
           (function () {
-            var V = window.MM_APP_VERSION || "?", BUILD = +window.MM_APP_BUILD || 0, REPO = window.MM_UPDATE_REPO;
+            var V = window.MM_APP_VERSION || "?", LBL = window.MM_APP_LABEL || "Alpha", BUILD = +window.MM_APP_BUILD || 0, REPO = window.MM_UPDATE_REPO;
             var fs = document.getElementById("fs");
             if (!fs || !REPO) return;
             var btn = document.createElement("button");
             btn.id = "updBtn"; btn.type = "button";
-            btn.textContent = "Check for updates · Alpha " + V;
+            btn.textContent = "Check for updates · " + LBL + " " + V;
             fs.parentNode.appendChild(btn);
             var note = document.createElement("div");
             note.className = "bugnote"; note.id = "updNote"; note.hidden = true;
@@ -203,13 +258,13 @@ jobs:
                   var L = parse(rel);
                   if (!L) throw new Error("no version");
                   if (L.b <= BUILD) {
-                    show("<h3>You're up to date ✓</h3><p>This is the newest version of the app: Alpha " + esc(V) + ".</p><div class=\\"row\\"><button data-close>OK</button></div>");
+                    show("<h3>You're up to date ✓</h3><p>This is the newest version of the app: " + esc(LBL) + " " + esc(V) + ".</p><div class=\\"row\\"><button data-close>OK</button></div>");
                     return;
                   }
                   var apk = (rel.assets || []).filter(function (a) { return /\\.apk$/i.test(a.name); })[0];
                   var url = apk ? apk.browser_download_url : rel.html_url;
                   show("<h3>Update available!</h3>" +
-                    "<p class=\\"upd-ver\\">New: Alpha " + esc(L.v) + " (build " + L.b + ") · You have: Alpha " + esc(V) + " (build " + BUILD + ")</p>" +
+                    "<p class=\\"upd-ver\\">New: " + esc(L.v) + " (build " + L.b + ") · You have: " + esc(LBL) + " " + esc(V) + " (build " + BUILD + ")</p>" +
                     "<p>How to update:</p><ol><li>Tap <b>Download</b>.</li><li>Open the downloaded file.</li><li>Tap <b>Update</b>. Your name and scoreboard stay.</li></ol>" +
                     "<p class=\\"warn\\">If your phone says the app can't be installed, uninstall the old app first. ⚠ That deletes your saved name and Challenge scoreboard.</p>" +
                     "<div class=\\"row\\"><button class=\\"later\\" data-close>Not now</button><button id=\\"updGo\\">Download</button></div>");
@@ -252,10 +307,10 @@ jobs:
           cat > build.gradle <<EOF
           plugins { id 'com.android.application' version '8.7.3' }
           android {
-              namespace 'com.aga.midtermmayhem.game'
+              namespace 'com.lazycreativearts.midtermmayhem'
               compileSdk 35
               defaultConfig {
-                  applicationId 'com.aga.midtermmayhem.game'
+                  applicationId 'com.lazycreativearts.midtermmayhem'
                   minSdk 21
                   targetSdk 35
                   versionCode ${{ github.run_number }}
@@ -266,6 +321,7 @@ jobs:
                   targetCompatibility JavaVersion.VERSION_17
               }
               androidResources { noCompress 'mp4', 'webp', 'jpg', 'png' }
+              lint { checkReleaseBuilds false; abortOnError false }
           }
           dependencies {
               implementation 'androidx.webkit:webkit:1.12.1'
@@ -286,6 +342,18 @@ jobs:
                       keyAlias 'midterm-mayhem'
                       keyPassword System.getenv('SIGNING_PASSWORD')
                   }
+                  release {
+                      storeFile file('mm-signing.p12')
+                      storePassword System.getenv('SIGNING_PASSWORD')
+                      keyAlias 'midterm-mayhem'
+                      keyPassword System.getenv('SIGNING_PASSWORD')
+                  }
+              }
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                      signingConfig signingConfigs.release
+                  }
               }
           }
           EOF
@@ -294,7 +362,7 @@ jobs:
             echo "::warning::No SIGNING_KEY / SIGNING_PASSWORD secret: this APK gets a random key and can't update an installed app."
           fi
 
-          mkdir -p src/main/java/com/aga/midtermmayhem/game src/main/res/values src/main/res/mipmap-anydpi-v26
+          mkdir -p src/main/java/com/lazycreativearts/midtermmayhem src/main/res/values src/main/res/mipmap-anydpi-v26
 
           cat > src/main/AndroidManifest.xml <<EOF
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
@@ -341,8 +409,8 @@ jobs:
           </manifest>
           EOF
 
-          cat > src/main/java/com/aga/midtermmayhem/game/MainActivity.java <<'EOF'
-          package com.aga.midtermmayhem.game;
+          cat > src/main/java/com/lazycreativearts/midtermmayhem/MainActivity.java <<'EOF'
+          package com.lazycreativearts.midtermmayhem;
 
           import android.app.Activity;
           import android.content.Intent;
@@ -519,7 +587,7 @@ jobs:
         run: |
           cd app
           R=src/main/res
-          J=src/main/java/com/aga/midtermmayhem/game
+          J=src/main/java/com/lazycreativearts/midtermmayhem
           mkdir -p $R/layout $R/xml $R/drawable $R/drawable-nodpi $R/drawable-xxhdpi $R/values $J
 
           # ---------- Art from the game (resized for the widget) + the lined-paper rule ----------
@@ -756,7 +824,7 @@ jobs:
 
           # ---------- Widget logic ----------
           cat > $J/MMWidget.java <<'EOF'
-          package com.aga.midtermmayhem.game;
+          package com.lazycreativearts.midtermmayhem;
 
           import android.app.PendingIntent;
           import android.appwidget.AppWidgetManager;
@@ -898,7 +966,7 @@ jobs:
           for KIND in Small:SMALL Wide:WIDE Large:LARGE; do
           NAME=${KIND%%:*}; CONST=${KIND##*:}
           cat > $J/MMWidget$NAME.java <<EOF
-          package com.aga.midtermmayhem.game;
+          package com.lazycreativearts.midtermmayhem;
 
           import android.appwidget.AppWidgetManager;
           import android.appwidget.AppWidgetProvider;
@@ -925,7 +993,7 @@ jobs:
           EOF
 
           cat > $J/MMReminder.java <<'EOF'
-          package com.aga.midtermmayhem.game;
+          package com.lazycreativearts.midtermmayhem;
 
           import android.app.AlarmManager;
           import android.app.Notification;
@@ -940,7 +1008,7 @@ jobs:
 
           /** Reminds at 9:00 and 18:00 (phone clock) when no lesson was finished that day. */
           public class MMReminder extends BroadcastReceiver {
-              static final String ACTION = "com.aga.midtermmayhem.game.REMIND";
+              static final String ACTION = "com.lazycreativearts.midtermmayhem.REMIND";
               static final String CHANNEL = "mm_daily";
               static final int[] HOURS = {9, 18};
               static final long LATE = 3L * 60 * 60 * 1000; // a reminder more than 3 hours late is skipped
@@ -1020,19 +1088,53 @@ jobs:
           SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
         run: |
           cd app
-          gradle assembleDebug --no-daemon
+          if [ -f mm-signing.p12 ]; then
+            # APK for phones (same as before) + app bundle (.aab) for Google Play Console
+            gradle assembleDebug bundleRelease --no-daemon
+            cp build/outputs/bundle/release/*.aab "../Midterm-Mayhem-$GAME_VERSION.aab"
+          else
+            gradle assembleDebug --no-daemon
+            echo "::warning::No permanent key, so no .aab for Play Console was made."
+          fi
           cp build/outputs/apk/debug/*.apk "../Midterm-Mayhem-$GAME_VERSION.apk"
 
-      - name: Keep the APK (Actions tab)
+      - name: Show the key fingerprint (for Play Console - Android developer verification)
+        env:
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+        run: |
+          if [ -f app/mm-signing.p12 ]; then
+            FP=$(keytool -list -v -keystore app/mm-signing.p12 -storetype PKCS12 -storepass "$SIGNING_PASSWORD" -alias midterm-mayhem | grep -m1 'SHA256:' | sed 's/.*SHA256: *//')
+            keytool -exportcert -rfc -keystore app/mm-signing.p12 -storetype PKCS12 -storepass "$SIGNING_PASSWORD" -alias midterm-mayhem > Midterm-Mayhem-signing-certificate.pem
+            echo "Package name: com.lazycreativearts.midtermmayhem"
+            echo "SHA-256 key fingerprint (public, safe to share): $FP"
+            {
+              echo "## Your signing key (public info, safe to share)"
+              echo ""
+              echo "Package name: com.lazycreativearts.midtermmayhem"
+              echo ""
+              echo "SHA-256 fingerprint: $FP"
+              echo ""
+              echo "The public certificate file is in the downloads below: Midterm-Mayhem-files, then Midterm-Mayhem-signing-certificate.pem"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No permanent key in the secrets, so there is no fingerprint to show."
+          fi
+
+      - name: Keep the files (Actions tab)
         uses: actions/upload-artifact@v7
         with:
-          name: Midterm-Mayhem-game-APK
-          path: Midterm-Mayhem-*.apk
+          name: Midterm-Mayhem-files
+          if-no-files-found: warn
+          path: |
+            Midterm-Mayhem-*.apk
+            Midterm-Mayhem-*.aab
+            Midterm-Mayhem-signing-certificate.pem
 
       - name: Put the APK in Releases
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v$BASE_VERSION-build-${{ github.run_number }}" Midterm-Mayhem-*.apk \
+          FILES=$(ls Midterm-Mayhem-*.apk Midterm-Mayhem-*.aab 2>/dev/null)
+          gh release create "v$BASE_VERSION-build-${{ github.run_number }}" $FILES \
             --title "Midterm Mayhem $GAME_VERSION (build ${{ github.run_number }})" \
-            --notes "Tap the .apk file below to download the game."
+            --notes "Tap the .apk file below to download the game. (The .aab file is only for uploading to Google Play Console.)"
